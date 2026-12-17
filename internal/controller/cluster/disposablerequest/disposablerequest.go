@@ -18,6 +18,7 @@ package disposablerequest
 
 import (
 	"context"
+	"math/rand/v2"
 	"time"
 
 	"github.com/crossplane/crossplane-runtime/v2/pkg/feature"
@@ -153,7 +154,7 @@ func (r *errorConditionReconciler) clearErrorObserved(ctx context.Context, cr *v
 }
 
 // Setup adds a controller that reconciles AsyncDisposableRequest managed resources.
-func Setup(mgr ctrl.Manager, o controller.Options, timeout time.Duration) error {
+func Setup(mgr ctrl.Manager, o controller.Options, timeout, pollJitter time.Duration) error {
 	name := managed.ControllerName(v1alpha2.AsyncDisposableRequestGroupKind)
 
 	reconcilerOptions := []managed.ReconcilerOption{
@@ -165,7 +166,7 @@ func Setup(mgr ctrl.Manager, o controller.Options, timeout time.Duration) error 
 		}),
 		managed.WithLogger(o.Logger.WithValues("controller", name)),
 		managed.WithPollInterval(o.PollInterval),
-		WithCustomPollIntervalHook(),
+		WithCustomPollIntervalHook(pollJitter),
 		managed.WithTimeout(timeout),
 		managed.WithRecorder(event.NewAPIRecorder(mgr.GetEventRecorderFor(name))),
 		managed.WithDeterministicExternalName(true),
@@ -499,8 +500,20 @@ func (c *external) Disconnect(_ context.Context) error {
 }
 
 // WithCustomPollIntervalHook returns a managed.ReconcilerOption that sets a custom poll interval based on the AsyncDisposableRequest spec.
-func WithCustomPollIntervalHook() managed.ReconcilerOption {
-	return managed.WithPollIntervalHook(customPollIntervalHook)
+// A non-zero pollJitter adds a random delay in [0, pollJitter) so resources do not poll in lockstep.
+// The hook only adds jitter, so a request never reconciles before its NextReconcile time.
+func WithCustomPollIntervalHook(pollJitter time.Duration) managed.ReconcilerOption {
+	return managed.WithPollIntervalHook(jitteredPollIntervalHook(pollJitter))
+}
+
+func jitteredPollIntervalHook(pollJitter time.Duration) managed.PollIntervalHook {
+	return func(mg resource.Managed, pollInterval time.Duration) time.Duration {
+		d := customPollIntervalHook(mg, pollInterval)
+		if pollJitter > 0 {
+			d += rand.N(pollJitter) //nolint:gosec // No need for secure randomness.
+		}
+		return d
+	}
 }
 
 // customPollIntervalHook computes the duration until the next reconcile based on the

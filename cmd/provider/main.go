@@ -57,6 +57,7 @@ func main() {
 
 		syncInterval            = app.Flag("sync", "How often all resources will be double-checked for drift from the desired state.").Short('s').Default("1h").Duration()
 		pollInterval            = app.Flag("poll", "How often individual resources will be checked for drift from the desired state").Default("1m").Duration()
+		pollJitter              = app.Flag("poll-jitter", "If non-zero, randomizes each poll interval by up to this value so resources are not all checked at once. Must be less than --poll.").Default("0s").Duration()
 		pollStateMetricInterval = app.Flag("poll-state-metric", "State metric recording interval").Default("5s").Duration()
 
 		maxReconcileRate = app.Flag("max-reconcile-rate", "The global maximum rate per second at which resources may checked for drift from the desired state.").Default("10").Int()
@@ -66,6 +67,9 @@ func main() {
 		changelogsSocketPath     = app.Flag("changelogs-socket-path", "Path for changelogs socket (if enabled)").Default("/var/run/changelogs/changelogs.sock").Envar("CHANGELOGS_SOCKET_PATH").String()
 	)
 	kingpin.MustParse(app.Parse(os.Args[1:]))
+	if *pollJitter < 0 || *pollJitter >= *pollInterval {
+		kingpin.Fatalf("--poll-jitter (%s) must be non-negative and less than --poll (%s)", *pollJitter, *pollInterval)
+	}
 
 	zl := zap.New(zap.UseDevMode(*debug))
 	log := logging.NewLogrLogger(zl.WithName("provider-http-async"))
@@ -149,6 +153,6 @@ func main() {
 	}
 
 	kingpin.FatalIfError(customresourcesgate.Setup(mgr, o), "Cannot setup CRD gate controller")
-	kingpin.FatalIfError(httpasync.SetupGated(mgr, o), "Cannot setup HTTP Async controllers")
+	kingpin.FatalIfError(httpasync.SetupGated(mgr, o, *pollJitter), "Cannot setup HTTP Async controllers")
 	kingpin.FatalIfError(mgr.Start(ctrl.SetupSignalHandler()), "Cannot start controller manager")
 }

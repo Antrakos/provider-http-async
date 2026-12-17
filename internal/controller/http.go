@@ -28,13 +28,13 @@ import (
 
 // SetupGated creates all HTTP Async controllers with safe-start support and adds them to
 // the supplied manager.
-func SetupGated(mgr ctrl.Manager, o controller.Options) error {
+func SetupGated(mgr ctrl.Manager, o controller.Options, pollJitter time.Duration) error {
 	timeout := 5 * time.Minute
-	for _, setup := range []func(ctrl.Manager, controller.Options, time.Duration) error{
+	for _, setup := range []func(ctrl.Manager, controller.Options, time.Duration, time.Duration) error{
 		cluster.SetupGated,
 		namespaced.SetupGated,
 	} {
-		if err := setup(mgr, o, timeout); err != nil {
+		if err := setup(mgr, o, timeout, pollJitter); err != nil {
 			return err
 		}
 	}
