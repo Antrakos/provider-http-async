@@ -11,6 +11,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
 
+	"github.com/Antrakos/provider-http-async/apis/common"
 	httpClient "github.com/Antrakos/provider-http-async/internal/clients/http"
 	datapatcher "github.com/Antrakos/provider-http-async/internal/data-patcher"
 	"github.com/Antrakos/provider-http-async/internal/jq"
@@ -94,7 +95,7 @@ func DeployAction(svcCtx *service.ServiceContext, crCtx *service.RequestCRContex
 			// (SetRequestStatus increments the counter and returns nil), so the reconciler reports
 			// success and requeues forever — silent rather than merely stuck. Status is persisted
 			// first (above), so the response/statusCode/failure counter stay visible.
-			if utils.IsHTTPError(details.HttpResponse.StatusCode, spec.GetAllowedStatusCodes()) {
+			if actionFailed(action, details.HttpResponse.StatusCode, spec.GetAllowedStatusCodes()) {
 				if msg, terminal := classifyMutateTerminalError(crCtx, &details.HttpResponse); terminal {
 					return polling.SetTerminalFailure(svcCtx, crCtx, msg, false)
 				}
@@ -128,6 +129,11 @@ func DeployAction(svcCtx *service.ServiceContext, crCtx *service.RequestCRContex
 			}
 			if err := statusHdlr.SetRequestStatus(); err != nil {
 				return err
+			}
+			if !actionFailed(action, details.HttpResponse.StatusCode, spec.GetAllowedStatusCodes()) {
+				// Not a failure after all: a 404 on REMOVE means the resource is already gone,
+				// which is what the deletion was for. There is no operation to poll.
+				return nil
 			}
 			if msg, terminal := classifyMutateTerminalError(crCtx, &details.HttpResponse); terminal {
 				return polling.SetTerminalFailure(svcCtx, crCtx, msg, false)
@@ -200,6 +206,16 @@ func DeployAction(svcCtx *service.ServiceContext, crCtx *service.RequestCRContex
 	// Poll completed successfully. Extract externalRef and atomically clear the anchor so
 	// future reconciles OBSERVE instead of resuming.
 	return extractAndPersistExternalRef(svcCtx, crCtx, mutateResponseMap, result.PollResponse)
+}
+
+// actionFailed reports whether statusCode means action failed. A status in
+// allowedStatusCodes never does, and a 404 on REMOVE means the resource is
+// already gone, which is what the deletion was for.
+func actionFailed(action string, statusCode int, allowedStatusCodes []int) bool {
+	if !utils.IsHTTPError(statusCode, allowedStatusCodes) {
+		return false
+	}
+	return action != common.ActionRemove || statusCode != http.StatusNotFound
 }
 
 // handlePollOperationFailure classifies a poll-confirmed operation failure via spec.isTerminalError

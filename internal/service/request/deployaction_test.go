@@ -1324,7 +1324,7 @@ func TestDeployAction_NonPolling_NonSuccess_SurfacesError(t *testing.T) {
 	}{
 		{"UpdatePatch404", "UPDATE", "PATCH", 404},
 		{"UpdatePut500", "UPDATE", "PUT", 500},
-		{"RemoveDelete404", "REMOVE", "DELETE", 404},
+		{"RemoveDelete409", "REMOVE", "DELETE", 409},
 		{"CreatePost400", "CREATE", "POST", 400},
 	}
 	for _, tc := range cases {
@@ -1388,6 +1388,62 @@ func TestDeployAction_NonPolling_AllowedStatusCode_NotSurfaced(t *testing.T) {
 
 	if err := DeployAction(svcCtx, crCtx, "UPDATE"); err != nil {
 		t.Fatalf("expected no error for allow-listed 409, got %v", err)
+	}
+}
+
+// TestDeployAction_NonPolling_RemoveNotFound_NotSurfaced: a 404 on REMOVE means the remote resource
+// is already gone, which is what the deletion was for. It must not be returned as an error (that
+// would hold the finalizer and retry a deletion that already achieved its goal), while the response
+// is still persisted for operator inspection.
+func TestDeployAction_NonPolling_RemoveNotFound_NotSurfaced(t *testing.T) {
+	httpMock := &MockHttpClient{
+		MockSendRequest: func(ctx context.Context, method string, url httpClient.Data, body, headers httpClient.Data, tlsConfig *httpClient.TLSConfigData) (httpClient.HttpDetails, error) {
+			return httpClient.HttpDetails{HttpResponse: httpClient.HttpResponse{StatusCode: 404, Body: `{"error":"not found"}`}}, nil
+		},
+	}
+	cr := &v1alpha2.AsyncRequest{
+		ObjectMeta: v1.ObjectMeta{Name: "test-remove-404", Namespace: "testns"},
+		Spec: v1alpha2.AsyncRequestSpec{
+			ForProvider: v1alpha2.AsyncRequestParameters{
+				Payload:  v1alpha2.Payload{Body: testBody, BaseUrl: testURL},
+				Mappings: []v1alpha2.Mapping{{Method: "DELETE", Action: "REMOVE", URL: ".payload.baseUrl"}},
+			},
+		},
+	}
+	svcCtx := service.NewServiceContext(context.Background(), mockKube(), logging.NewNopLogger(), httpMock, nil)
+	crCtx := service.NewRequestCRContext(cr)
+
+	if err := DeployAction(svcCtx, crCtx, "REMOVE"); err != nil {
+		t.Fatalf("expected no error for a 404 on REMOVE, got %v", err)
+	}
+	if cr.Status.Response.StatusCode != 404 {
+		t.Errorf("expected persisted status code 404, got %d", cr.Status.Response.StatusCode)
+	}
+}
+
+// TestDeployAction_PollingMutate_RemoveNotFound_NotSurfaced: the same exemption holds on the
+// polling path, and no operation anchor is persisted — there is nothing to poll for a resource
+// that is already gone.
+func TestDeployAction_PollingMutate_RemoveNotFound_NotSurfaced(t *testing.T) {
+	httpMock := &MockHttpClient{
+		MockSendRequest: func(ctx context.Context, method string, url httpClient.Data, body, headers httpClient.Data, tlsConfig *httpClient.TLSConfigData) (httpClient.HttpDetails, error) {
+			return httpClient.HttpDetails{HttpResponse: httpClient.HttpResponse{StatusCode: 404, Body: `{"error":"not found"}`}}, nil
+		},
+	}
+	cr := crWithPolling(`"http://api/operations/1"`, nil)
+	cr.Spec.ForProvider.Mappings[0].Action = "REMOVE"
+	cr.Spec.ForProvider.Mappings[0].Method = "DELETE"
+	svcCtx := service.NewServiceContext(context.Background(), mockKube(), logging.NewNopLogger(), httpMock, nil)
+	crCtx := service.NewRequestCRContext(cr)
+
+	if err := DeployAction(svcCtx, crCtx, "REMOVE"); err != nil {
+		t.Fatalf("expected no error for a 404 on a polling REMOVE, got %v", err)
+	}
+	if cr.Status.Polling.Response != nil {
+		t.Error("expected no polling.response anchor for a REMOVE that found nothing to delete")
+	}
+	if cr.Status.Response.StatusCode != 404 {
+		t.Errorf("expected persisted status code 404, got %d", cr.Status.Response.StatusCode)
 	}
 }
 
