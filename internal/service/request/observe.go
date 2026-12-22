@@ -289,7 +289,11 @@ func observeExternalRefDriven(
 // observeResponseDriven handles resources whose OBSERVE URL does NOT reference
 // .status.externalRef — exactly base provider-http. status.response is the identity signal:
 // isObjectValidForObservation (a stored response that is not a failed POST) is the created-signal.
-// No identity gate, no anchor. No externalRef identity is reachable (the URL does not use it).
+// No identity gate, no anchor. The URL does not use .status.externalRef, so it never gates
+// existence — but spec.externalRef is still honoured here: a resource that already exists is
+// adopted, CREATE never fires, and the mutate response that normally carries the id never
+// arrives, so externalRef is extracted from the OBSERVE response instead (see
+// extractExternalRefFromObserve).
 func observeResponseDriven(
 	svcCtx *service.ServiceContext,
 	crCtx *service.RequestCRContext,
@@ -345,7 +349,27 @@ func observeResponseDriven(
 	// Apply response data to secrets and update CR status with response
 	secretConfigs := spec.GetSecretInjectionConfigs()
 	datapatcher.ApplyResponseDataToSecrets(svcCtx.Ctx, svcCtx.LocalKube, svcCtx.Logger, &details.HttpResponse, secretConfigs, crCtx.GetCR())
-	return determineIfUpToDate(svcCtx, crCtx, details, responseErr)
+
+	observeDetails, err := determineIfUpToDate(svcCtx, crCtx, details, responseErr)
+	if err != nil {
+		return observeDetails, err
+	}
+
+	// Adoption: the remote object exists and CREATE will not fire, so the mutate response that
+	// normally carries the identity never arrives. Extract it from the OBSERVE response instead,
+	// once — an already-established identity (from CREATE, a poll, or the crossplane.io/external-name
+	// annotation) is never overwritten. Only a successful OBSERVE is mined (an error body is not
+	// the resource), and only a non-terminal one: persisting an identity on the
+	// missing-UPDATE-mapping stall would move that shape from "abandon on delete" to "hold the
+	// finalizer" (IsUpToDate's deleted-terminal gate), a deletion-semantics change that does not
+	// belong to a routine reconcile.
+	if observeDetails.TerminalError == "" && utils.IsHTTPSuccess(details.HttpResponse.StatusCode) {
+		if extractErr := extractExternalRefFromObserve(svcCtx, crCtx, &details.HttpResponse); extractErr != nil {
+			svcCtx.Logger.Info("failed to extract externalRef from observe response", "error", extractErr.Error())
+		}
+	}
+
+	return observeDetails, nil
 }
 
 // determineIfUpToDate determines if the object is up to date based on the response check.

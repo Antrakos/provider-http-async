@@ -1785,3 +1785,167 @@ func TestIsUpToDate_ExternalRef_NonSuccessStatusClassification(t *testing.T) {
 		})
 	}
 }
+
+// Test_isUpToDate_ExternalRefFromObserveResponse covers identity adoption on the
+// response-driven OBSERVE path: the remote object already exists, so CREATE never fires and
+// the mutate response that normally carries the id never arrives. spec.externalRef is then
+// evaluated against the OBSERVE response — once, and only while status.externalRef is empty.
+func Test_isUpToDate_ExternalRefFromObserveResponse(t *testing.T) {
+	const observeURL = `.payload.baseUrl + "/users?username=bot"`
+
+	type args struct {
+		http      httpClient.Client
+		localKube client.Client
+		mg        *v1alpha2.AsyncRequest
+	}
+	type want struct {
+		err         error
+		externalRef string
+		// gets counts LocalKube.Get calls: the extraction fetches the CR only when it has a
+		// value to persist, so a non-zero count proves a status write was prepared.
+		gets int
+	}
+
+	okObserve := func(respBody string) httpClient.Client {
+		return &MockHttpClient{
+			MockSendRequest: func(ctx context.Context, method string, url httpClient.Data, body httpClient.Data, headers httpClient.Data, tlsConfigData *httpClient.TLSConfigData) (httpClient.HttpDetails, error) {
+				return httpClient.HttpDetails{HttpResponse: httpClient.HttpResponse{StatusCode: http.StatusOK, Body: respBody}}, nil
+			},
+		}
+	}
+	var gets int // Get calls made during the subtest, reset per case
+	countingKube := func() client.Client {
+		return &test.MockClient{
+			MockGet: func(_ context.Context, _ client.ObjectKey, _ client.Object) error {
+				gets++
+				return nil
+			},
+			MockStatusUpdate: test.NewMockSubResourceUpdateFn(nil),
+		}
+	}
+	observeOnly := func(r *v1alpha2.AsyncRequest) {
+		r.Status.Response = v1alpha2.Response{}
+		r.Status.ExternalRef = ""
+		r.Spec.ForProvider.ExternalRef = `.response.body | (if type == "string" then fromjson else . end) | (if type == "array" then .[0].id else .id end) | tostring`
+		r.Spec.ForProvider.Mappings = []v1alpha2.Mapping{{Method: http.MethodGet, Action: "OBSERVE", URL: observeURL}}
+	}
+
+	cases := map[string]struct {
+		args args
+		want want
+	}{
+		"Adopted_IdentityExtractedFromObserveResponse": {
+			args: args{
+				http:      okObserve(`[{"id":45850452,"username":"bot"}]`),
+				localKube: countingKube(),
+				mg:        httpRequest(observeOnly),
+			},
+			want: want{externalRef: "45850452", gets: 1},
+		},
+		"ExistingIdentityNotOverwritten": {
+			args: args{
+				http:      okObserve(`[{"id":45850452,"username":"bot"}]`),
+				localKube: countingKube(),
+				mg: httpRequest(func(r *v1alpha2.AsyncRequest) {
+					observeOnly(r)
+					r.Status.ExternalRef = "existing-1"
+				}),
+			},
+			want: want{externalRef: "existing-1"},
+		},
+		// The documented dual-shape expression also handles an API that answers the lookup with a
+		// single object rather than a list.
+		"ObjectShapedObserveResponse": {
+			args: args{
+				http:      okObserve(`{"id":777,"username":"bot"}`),
+				localKube: countingKube(),
+				mg:        httpRequest(observeOnly),
+			},
+			want: want{externalRef: "777", gets: 1},
+		},
+		// An error response on an already-created resource is not mined either: the body of a 500
+		// is not the resource, whatever ids it happens to carry.
+		"Non2xxOnAlreadyCreated_NoExtraction": {
+			args: args{
+				http: &MockHttpClient{
+					MockSendRequest: func(ctx context.Context, method string, url httpClient.Data, body httpClient.Data, headers httpClient.Data, tlsConfigData *httpClient.TLSConfigData) (httpClient.HttpDetails, error) {
+						return httpClient.HttpDetails{HttpResponse: httpClient.HttpResponse{StatusCode: http.StatusInternalServerError, Body: `{"id":999}`}}, nil
+					},
+				},
+				localKube: countingKube(),
+				mg: httpRequest(func(r *v1alpha2.AsyncRequest) {
+					observeOnly(r)
+					r.Status.Response = v1alpha2.Response{Body: `[{"id":45850452}]`, StatusCode: http.StatusOK}
+					r.Spec.ForProvider.Mappings = []v1alpha2.Mapping{
+						testPostMapping,
+						{Method: http.MethodGet, Action: "OBSERVE", URL: observeURL},
+						testPutMapping,
+					}
+				}),
+			},
+		},
+		// The sub-resource is absent (resourceExistsCheck false) even though the parent returned
+		// 200 with an id in its body: routing goes to CREATE and no identity may be mined from it.
+		"SubResourceAbsent_NoExtraction": {
+			args: args{
+				http:      okObserve(`{"id":999}`),
+				localKube: countingKube(),
+				mg: httpRequest(func(r *v1alpha2.AsyncRequest) {
+					observeOnly(r)
+					r.Spec.ForProvider.ExternalRef = `.response.body.id | tostring`
+					r.Spec.ForProvider.ResourceExistsCheck = v1alpha2.ExpectedResponseCheck{
+						Type:  v1alpha2.ExpectedResponseCheckTypeCustom,
+						Logic: `.response.body.present == true`,
+					}
+				}),
+			},
+			want: want{err: errNotFound},
+		},
+		// An expression written for the mutate response shape (an object, here an array) yields
+		// nothing against the OBSERVE body: logged, left empty, and no status write is issued.
+		"ExpressionYieldsNothing_NoWrite": {
+			args: args{
+				http:      okObserve(`[{"id":45850452,"username":"bot"}]`),
+				localKube: countingKube(),
+				mg: httpRequest(func(r *v1alpha2.AsyncRequest) {
+					observeOnly(r)
+					r.Spec.ForProvider.ExternalRef = `.response.body.id`
+				}),
+			},
+		},
+		// A missing-UPDATE-mapping terminal must not gain an identity: the empty externalRef is
+		// what lets a deleted copy of that stalled shape be abandoned instead of held Terminating.
+		"TerminalObservation_NoExtraction": {
+			args: args{
+				http:      okObserve(`[{"id":45850452,"username":"bot"}]`),
+				localKube: countingKube(),
+				mg: httpRequest(func(r *v1alpha2.AsyncRequest) {
+					observeOnly(r)
+					r.Spec.ForProvider.ExpectedResponseCheck = v1alpha2.ExpectedResponseCheck{
+						Type:  v1alpha2.ExpectedResponseCheckTypeCustom,
+						Logic: `false`,
+					}
+				}),
+			},
+			// One Get, from SetTerminalFailure persisting the terminal — not from extraction.
+			want: want{gets: 1},
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			gets = 0
+			svcCtx := service.NewServiceContext(context.Background(), tc.args.localKube, logging.NewNopLogger(), tc.args.http, nil)
+			_, gotErr := IsUpToDate(svcCtx, service.NewRequestCRContext(tc.args.mg))
+			if diff := cmp.Diff(tc.want.err, gotErr, test.EquateErrors()); diff != "" {
+				t.Fatalf("IsUpToDate(...): -want error, +got error: %s", diff)
+			}
+			if tc.args.mg.Status.ExternalRef != tc.want.externalRef {
+				t.Errorf("status.externalRef = %q, want %q", tc.args.mg.Status.ExternalRef, tc.want.externalRef)
+			}
+			if gets != tc.want.gets {
+				t.Errorf("LocalKube.Get calls = %d, want %d", gets, tc.want.gets)
+			}
+		})
+	}
+}

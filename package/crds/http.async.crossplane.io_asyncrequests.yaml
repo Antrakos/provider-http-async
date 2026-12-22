@@ -105,7 +105,11 @@ spec:
                     description: |-
                       ExternalRef is a top-level jq expression that extracts the stable external
                       identifier. Evaluated against .poll.response first, falling back to
-                      .response. The result is written to status.externalRef.
+                      .response. Also evaluated against the OBSERVE response when the resource is
+                      adopted (OBSERVE found it already existing, so CREATE never fired) and no
+                      identity is established yet — the expression must therefore tolerate the
+                      OBSERVE response shape, not just the mutate one. The result is written to
+                      status.externalRef.
                     type: string
                   gcp:
                     description: |-

@@ -66,6 +66,14 @@ duplicate. It is cleared only when the operation completes (or the resource is d
 remote resource after the operation completes. For async APIs it is evaluated against
 `.poll.response`; for sync APIs against `.response`.
 
+It is also evaluated against the **OBSERVE response** when the resource is *adopted* —
+OBSERVE found it already existing, so CREATE never fired and no mutate response ever
+arrived to carry the id. This happens once, and only while `status.externalRef` is empty:
+an identity that came from CREATE, a poll, or the `crossplane.io/external-name`
+annotation is never overwritten. Because the same expression sees two response shapes
+when both paths are reachable, write it to tolerate both (e.g.
+`.response.body | (if type == "string" then fromjson else . end) | (if type == "array" then .[0].id else .id end) | tostring`).
+
 ```yaml
 forProvider:
   externalRef: '.poll.response.body.response.model | split("/") | last'
@@ -434,7 +442,7 @@ identity block is rejected with `Synced=False`.
 | `UPDATE.url` / `DELETE.url` | previous OBSERVE response | — | ✓ |
 | `expectedResponseCheck` | current OBSERVE response | — | ✓ |
 | `resourceExistsCheck` | current OBSERVE response | — | ✓ |
-| `externalRef` | mutate response (sync) | completed operation response (async) | ✓ |
+| `externalRef` | mutate response (sync), or the OBSERVE response on adoption | completed operation response (async) | ✓ |
 
 ### Differences from provider-http
 

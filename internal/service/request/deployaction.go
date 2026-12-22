@@ -402,6 +402,18 @@ func extractExternalRefFromResponse(svcCtx *service.ServiceContext, crCtx *servi
 	return extractExternalRefInto(svcCtx, crCtx, polling.ResponseToMap(resp), nil)
 }
 
+// extractExternalRefFromObserve is the adoption counterpart to extractExternalRefFromResponse: on
+// the response-driven OBSERVE path a resource that already exists never fires CREATE, so the
+// mutate response that normally carries the identity never arrives. It fills only an EMPTY
+// identity — one already established (CREATE, a poll, or the crossplane.io/external-name
+// annotation seeded before OBSERVE) is never overwritten.
+func extractExternalRefFromObserve(svcCtx *service.ServiceContext, crCtx *service.RequestCRContext, resp *httpClient.HttpResponse) error {
+	if crCtx.Status().GetExternalRefValue() != "" {
+		return nil
+	}
+	return extractExternalRefInto(svcCtx, crCtx, polling.ResponseToMap(resp), nil)
+}
+
 // extractAndPersistExternalRef evaluates spec.externalRef against the combined jq context
 // and writes the result along with a cleared polling.response anchor in one status flush.
 // RetryOnConflict handles optimistic-lock conflicts from concurrent reconciles.
@@ -442,21 +454,33 @@ func extractAndPersistExternalRef(
 	})
 }
 
+// extractExternalRefInto evaluates spec.externalRef against the given responses and, when it
+// yields a value, writes it to status.externalRef. Evaluation happens before the status write so
+// an expression that matches nothing costs no API call. A jq error or an empty result is logged
+// and leaves status.externalRef unchanged, matching the poll-completion path.
 func extractExternalRefInto(svcCtx *service.ServiceContext, crCtx *service.RequestCRContext, mutateResp, pollResp map[string]interface{}) error {
 	exprJQ := crCtx.Spec().GetExternalRef()
 	if exprJQ == "" {
 		return nil
 	}
+	jqCtx := buildExternalRefJQCtx(crCtx.Status(), mutateResp, pollResp)
+	value, err := jq.ParseString(exprJQ, jqCtx)
+	switch {
+	case err != nil:
+		// Surface the failure: downstream OBSERVE/UPDATE/DELETE URLs depend on
+		// .status.externalRef, so a broken expression is worth a visible log.
+		svcCtx.Logger.Info("externalRef jq expression failed to evaluate", "expr", exprJQ, "error", err.Error())
+		return nil
+	case value == "":
+		svcCtx.Logger.Info("externalRef jq expression yielded an empty value; leaving status.externalRef unchanged", "expr", exprJQ)
+		return nil
+	}
+
 	resource := crCtx.GetCR()
 	nn := types.NamespacedName{Name: resource.GetName(), Namespace: resource.GetNamespace()}
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		if err := svcCtx.LocalKube.Get(svcCtx.Ctx, nn, resource); err != nil {
 			return errors.Wrap(err, "failed to get resource before setting externalRef")
-		}
-		jqCtx := buildExternalRefJQCtx(crCtx.Status(), mutateResp, pollResp)
-		value, err := jq.ParseString(exprJQ, jqCtx)
-		if err != nil || value == "" {
-			return nil //nolint:nilerr // intentionally skip if jq returns empty
 		}
 		crCtx.StatusWriter().SetExternalRef(value)
 		return svcCtx.LocalKube.Status().Update(svcCtx.Ctx, resource)
